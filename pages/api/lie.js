@@ -8,6 +8,19 @@ import { getDaysUntilElection, getTopicForDay } from "../../lib/constants";
 let cache = null;
 let shownQuotes = [];
 
+const LIE_SCHEMA = {
+  type: "object",
+  properties: {
+    quote: { type: "string" },
+    context: { type: "string" },
+    verdict: { type: "string" },
+    rating: { type: "string" },
+    source: { type: "string" },
+  },
+  required: ["quote", "context", "verdict", "rating", "source"],
+  additionalProperties: false,
+};
+
 function todayKey() {
   return new Date().toISOString().slice(0, 10); // "2026-05-29"
 }
@@ -31,34 +44,49 @@ export default async function handler(req, res) {
 
   try {
     const client = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
-    const message = await client.messages.create({
-      model: "claude-sonnet-4-5",
-      max_tokens: 1000,
-      system: `You are a political fact-checker specializing in documenting false or misleading statements made by Donald Trump during his political career and presidencies. You present verified, documented falsehoods with citations. Be concise, factual, and cite real documented instances only. Never invent quotes — only reference statements that were actually fact-checked and documented by reputable sources like PolitiFact, Washington Post Fact Checker, or FactCheck.org. Return ONLY valid JSON with no markdown or code fences.`,
+    const message = await client.beta.messages.create({
+      model: "claude-sonnet-5-5",
+      // Thinking is on by default on Claude Sonnet 5.5 and counts toward max_tokens.
+      max_tokens: 16000,
+      output_config: {
+        effort: "medium",
+        // Structured outputs guarantee a valid JSON reply in this shape.
+        format: { type: "json_schema", schema: LIE_SCHEMA },
+      },
+      // If the model declines, the API retries the request on a fallback model it picks.
+      betas: ["server-side-fallback-2026-07-01"],
+      fallbacks: "default",
+      system: `You are a political fact-checker specializing in documenting false or misleading statements made by Donald Trump during his political career and presidencies. You present verified, documented falsehoods with citations. Be concise, factual, and cite real documented instances only. Never invent quotes — only reference statements that were actually fact-checked and documented by reputable sources like PolitiFact, Washington Post Fact Checker, or FactCheck.org.`,
       messages: [
         {
           role: "user",
           content: `Days until 2028 election: ${daysLeft}. Topic: ${topic.name}
-${shownQuotes.length > 0 ? `\nIMPORTANT: Do NOT repeat any of these already-shown quotes:\n${shownQuotes.map((q, i) => `${i + 1}. "${q}"`).join("\n")}\nPick a completely different documented falsehood.\n` : ""}
-Return a JSON object with exactly these fields:
-{
-  "quote": "The exact or close paraphrase of something false Trump actually said on this topic",
-  "topic": "${topic.name}",
-  "topicEmoji": "${topic.emoji}",
-  "context": "Brief context: when and where he said it (1-2 sentences)",
-  "verdict": "The factual truth in 2-3 sentences",
-  "rating": "The fact-checker's rating label, e.g. 'FALSE', 'PANTS ON FIRE', 'MOSTLY FALSE'",
-  "source": "Name of fact-checking organization (e.g. PolitiFact, Washington Post Fact Checker)"
-}
-
-Return only the JSON object. No markdown, no backticks.`,
+${shownQuotes.length > 0 ? `\nDo not repeat any of these already-shown quotes:\n${shownQuotes.map((q, i) => `${i + 1}. "${q}"`).join("\n")}\nPick a different documented falsehood.\n` : ""}
+Pick one documented false statement Trump made on this topic and fill in:
+- quote: the exact words, or a close paraphrase
+- context: when and where he said it (1-2 sentences)
+- verdict: the factual truth (2-3 sentences)
+- rating: the fact-checker's rating label, e.g. "FALSE", "PANTS ON FIRE", "MOSTLY FALSE"
+- source: the fact-checking organization, e.g. PolitiFact, Washington Post Fact Checker`,
         },
       ],
     });
 
-    const text = message.content.find((b) => b.type === "text")?.text || "{}";
-    const clean = text.replace(/```json|```/g, "").trim();
-    const lieData = JSON.parse(clean);
+    if (message.stop_reason === "refusal") {
+      console.error("Claude declined the request:", message.stop_details);
+      return res.status(502).json({ error: "Failed to fetch today's lie. Please try again." });
+    }
+    if (message.stop_reason === "max_tokens") {
+      console.error("Claude response hit max_tokens");
+      return res.status(502).json({ error: "Failed to fetch today's lie. Please try again." });
+    }
+
+    const text = message.content.find((b) => b.type === "text")?.text;
+    const lieData = {
+      ...JSON.parse(text),
+      topic: topic.name,
+      topicEmoji: topic.emoji,
+    };
 
     const payload = {
       ...lieData,
